@@ -56,11 +56,12 @@ test("mobile enrollment, recognition, duplicate prevention, removal and denied a
   await expect(button(page, "Capture sample 1")).toBeEnabled({
     timeout: 18000,
   });
-  await click(page, "Capture sample 1");
+  // CPU inference can keep the browser busy while Playwright finishes the click.
+  await button(page, "Capture sample 1").click({ timeout: 16000 });
   await expect(button(page, "Capture sample 2")).toBeEnabled({
     timeout: 16000,
   });
-  await click(page, "Capture sample 2");
+  await button(page, "Capture sample 2").click({ timeout: 16000 });
   await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 16000 });
   await expect(page.getByText("Enrolled", { exact: true })).toBeVisible();
   await click(page, "Overview");

@@ -12,7 +12,10 @@ A face-assisted attendance register for a small group, built for a teacher or te
 2. Choose **Add person** and create a workspace password. This opens an empty roster. Save the password somewhere secure. There is no recovery service.
 3. Enter a name, unique ID and start date. Group, role, phone and email are optional. The start date determines which past days can be recorded.
 4. Select **Enroll face** only with the person's permission. Capture two samples of the same person, one at a time, with a small change in angle. Use **Skip for now** for a manual-only profile.
-5. In **Overview**, select **Start camera**, then **Scan face**. Visually check the suggested identity before confirming. A second confirmed scan in a later minute records departure. Subsequent scans leave that day's record intact.
+5. Select **Overview → Start camera** and allow camera access if your browser asks. People can step into view one at a time. After three consistent matches, FrameCheck saves the arrival automatically and shows just the name in green. Keep the camera open for the next person. Use **Stop camera** to finish.
+6. For departures, use the separate **Check out** action. It appears when an enrolled person has an open attendance entry. It records one departure at a time. Repeated visits to the check-in camera never change the original arrival or create a departure.
+
+Sample mode and workspaces with no face templates open a camera preview only. Existing enrollments remain compatible. Make sure each person has agreed to automatic attendance before starting the scanner. For manual attendance, use the three-dot button in the log. The camera stops if the tab is hidden, the workspace locks or the scanner closes.
 
 The app uses the device's local date and clock. Change the 09:30 late threshold in **My workspace**. New check-ins after the threshold count as late. The checked-in percentage includes both on-time and late arrivals.
 
@@ -25,7 +28,7 @@ The app uses the device's local date and clock. Change the 09:30 late threshold 
 
 ## Storage and device transfer
 
-One workspace lives in this browser profile, encrypted with AES-GCM. Web Crypto derives the key from the password using PBKDF2-SHA256, a random salt and 600,000 iterations. Each save uses a new 96-bit nonce. The app locks after ten minutes of inactivity. Lock it explicitly before leaving a shared device.
+One workspace lives in this browser profile, encrypted with AES-GCM. Web Crypto derives the key from the password using PBKDF2-SHA256, a random salt and 600,000 iterations. Each save uses a new 96-bit nonce. The app locks after ten minutes without interaction or a new attendance event. Lock it explicitly before leaving a shared device.
 
 Choose **My workspace → Download encrypted backup** regularly. To transfer a roster, securely move the `.framecheck` file to the other device and choose **Restore from backup** with its original password. Restoring replaces the destination workspace. Save its backup first. Keep one active copy because changes on different devices do not automatically sync or merge.
 
@@ -36,9 +39,11 @@ Choose **My workspace → Download encrypted backup** regularly. To transfer a r
 
 ## Matching and limits
 
-The [camera pipeline](site/vision.js) uses [@vladmandic/face-api](https://github.com/vladmandic/face-api) with Tiny Face Detector, 68 facial landmarks and a 128-value descriptor. [Matching](site/core.js) uses the mean Euclidean distance to both enrollment samples. It rejects candidates above 0.46 or within 0.07 of the runner-up. Enrollment also checks for similar existing templates. Thresholds are engineering choices for this prototype.
+The [camera pipeline](site/vision.js) uses [@vladmandic/face-api](https://github.com/vladmandic/face-api). Tiny Face Detector handles the first pass. SSD MobileNet V1 checks the middle frame. If either detector finds no face, the other gets a second pass on that frame. The pipeline checks face count, size, detection confidence and head tilt before encoding. The 68-point alignment and 128-value face encoder preserve compatibility with earlier enrollments.
 
-This is a **supervised attendance aid**. There is no liveness detection. A photo may fool it. Lighting, appearance and camera quality can lead to mistakes. Always verify suggestions in person and provide a manual option. Never use a failed scan alone to mark someone absent or make a consequential decision. The tests use generated portraits and simulated video. They do not measure real-world accuracy or demographic performance.
+The [matcher](site/core.js) compares both enrollment samples. A candidate must be within a mean Euclidean distance of 0.46, within 0.53 of each sample, and at least 0.07 closer than the runner-up. The same person must win three consecutive fresh frames and the average of all three. Conflicting, stale or uncertain results reset the sequence. These thresholds are engineering choices for this prototype.
+
+**Use this as a supervised attendance aid.** There is no liveness detection. A photo can fool the scanner. A wrong match can create a record automatically. Supervise the camera, review the log and correct mistakes. Lighting, occlusion, appearance and camera quality affect performance. Never treat a missed match as proof of absence. The automated tests use generated portraits and simulated video. They do not measure real-world accuracy or demographic performance.
 
 ## Run and test
 

@@ -135,14 +135,76 @@ export function rank(people, vector) {
 }
 export function identify(people, vector) {
   const [first, next] = rank(people, vector);
-  if (!first || first.score > 0.46)
-    throw Error(
-      "No close match. Try better lighting or mark attendance manually.",
-    );
+  if (
+    !first ||
+    !Number.isFinite(first.score) ||
+    first.score > 0.46 ||
+    first.p.faces.some((x) => distance(vector, x) > 0.53)
+  )
+    throw Error("No close match");
   if (next && next.score - first.score < 0.07)
-    throw Error("Two matches are too close. Use manual attendance.");
+    throw Error("Two matches are too close");
   return first.p;
 }
+
+// Reject single-frame coincidences and stale, mixed or ambiguous evidence.
+export class MatchSequence {
+  constructor() {
+    this.reset();
+  }
+  reset() {
+    this.frames = [];
+    this.candidate = null;
+    this.lastTime = -1;
+  }
+  get verify() {
+    return this.frames.length === 1;
+  }
+  observe(people, vector, time) {
+    if (!vector || !Number.isFinite(time) || time <= this.lastTime) {
+      this.reset();
+      return null;
+    }
+    if (time - this.lastTime > 5) this.reset();
+    let p;
+    try {
+      p = identify(people, vector);
+    } catch {
+      this.reset();
+      return null;
+    }
+    if (
+      p.uid !== this.candidate ||
+      this.frames.some((x) => distance(x, vector) > 0.4)
+    )
+      this.reset();
+    this.candidate = p.uid;
+    this.frames.push(vector);
+    this.lastTime = time;
+    if (this.frames.length < 3) return null;
+    const mean = vector.map(
+      (_, i) =>
+        this.frames.reduce((sum, v) => sum + v[i], 0) / this.frames.length,
+    );
+    this.reset();
+    try {
+      return identify(people, mean).uid === p.uid ? p : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+// The default scanner never toggles an arrival into a departure. In particular,
+// a person who walks past again cannot change the day's record.
+export function attendanceChange(previous, time, cutoff, checkout = false) {
+  if (previous.status === "Not enrolled" || previous.out) return null;
+  if (checkout) {
+    if (!previous.in || time <= previous.in) return null;
+  } else if (previous.in) return null;
+  return scanEntry(previous, time, cutoff);
+}
+
 export function csv(db, people, dates) {
   const lines = [
     [

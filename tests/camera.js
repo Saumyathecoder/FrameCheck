@@ -15,6 +15,10 @@ export async function synthetic(page) {
           const paint = () => {
             ctx.fillStyle = "#ddd";
             ctx.fillRect(0, 0, 520, 520);
+            if (window.person === -2) {
+              ctx.drawImage(img, 0, 0, 450, 450, 0, 130, 258, 258);
+              ctx.drawImage(img, 450, 0, 450, 450, 262, 130, 258, 258);
+            }
             if (window.person >= 0)
               ctx.drawImage(
                 img,

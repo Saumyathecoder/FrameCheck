@@ -9,15 +9,15 @@ import {
   sample,
   states,
   record,
-  scanEntry,
+  attendanceChange,
   summary,
-  identify,
+  MatchSequence,
   rank,
   distance,
   csv,
 } from "./core.js";
 import { createKey, seal, openVault, commit, storageKey } from "./vault.js";
-import { ready, descriptor } from "./vision.js";
+import { ready, descriptor, watchFrames, ScanHint } from "./vision.js";
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -90,7 +90,7 @@ function error(e) {
   if (dialog.open && $("error")) $("error").textContent = text;
   else toast(text);
 }
-async function save(next) {
+async function save(next, signal) {
   if (!keys || busy) throw Error("Workspace unavailable. Try again.");
   busy = true;
   try {
@@ -98,7 +98,7 @@ async function save(next) {
       prev = raw;
     const data = await seal(next, key);
     if (key !== keys) throw Error("Workspace locked.");
-    await commit(data, prev);
+    await commit(data, prev, signal);
     if (key !== keys) return;
     raw = data;
     db = next;
@@ -115,8 +115,10 @@ function download(name, text, type) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 3000);
 }
-let stream;
+let stream, scanController;
 function stop() {
+  scanController?.abort();
+  scanController = null;
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
   if ($("preview")) $("preview").srcObject = null;
@@ -205,8 +207,8 @@ function overview() {
     .filter(Boolean)
     .join(",");
   return `<div class="overview">
- <section class="hero"><div class="eyebrow"><i></i>Camera off</div><h2>Face check-in</h2><p>Scan a face to record a check-in <br>or check-out.</p>
- ${btn("scan", "Start camera", "camera", "white")}</section>
+ <section class="hero"><div class="eyebrow"><i></i>Camera off</div><h2>Face check-in</h2><p>Recognize enrolled faces and <br>check them in automatically.</p>
+ <div class="scanner-actions">${btn("scan", "Start camera", "camera", "white")}${!isSample() && db.people.some((a) => a.faces.length && record(db, a, today).in && !record(db, a, today).out) ? btn("depart", "Check out", "", "depart") : ""}</div></section>
  <section class="card stats"><div class="line"><h2>Daily summary</h2><span class="count">${icon("users")}${total} ${total === 1 ? "person" : "people"}</span></div>
  <div class="statbody"><div class="ring" style="background:${arcs ? "conic-gradient(" + arcs + ")" : "#eef1f7"}"><div><b>${pct}%</b><small>Checked in</small></div></div>
  <div class="legend">${states.map((s, i) => `<div><i style="background:var(--c${i})"></i>${s}<b>${t[s]}</b></div>`).join("")}</div></div></section></div>`;
@@ -648,42 +650,151 @@ function consent(p) {
   modal(
     "Enroll face",
     person(p) +
-      `<p>With permission, capture two live samples in good light. Only the numerical face templates and enrollment date are stored. They are used to suggest a match during attendance.</p>
+      `<p>With permission, capture two live samples in good light. Only the numerical face templates and enrollment date are stored. The camera will automatically record attendance when it recognizes this person.</p>
  <p>Templates stay in this browser and any encrypted backups you create. Remove them from the profile at any time. Manual attendance is always available.</p>
- <label class="check"><input type="checkbox" required>I have this person’s permission to enroll their face for attendance.</label>${submit("Open camera")}`,
+ <label class="check"><input type="checkbox" required>I have this person’s permission to enroll their face for automatic attendance.</label>${submit("Open camera")}`,
     () => camera(p),
   );
 }
-async function camera(p) {
-  if (isSample()) return create(() => profile());
-  if (!p && !db.people.some((a) => a.faces.length))
-    return modal(
-      "Enroll a face first",
-      "<p>Add a person or choose a profile in People, then select Enroll face.</p>" +
-        btn("add", "Add person", "plus", "primary wide") +
-        btn("directory", "View people", "users", "wide"),
-    );
+async function camera(p, checkout = false) {
+  const enrolled = !isSample() && db.people.some((a) => a.faces.length);
+  const previewOnly = !p && !enrolled;
   const id = modal(
-    p ? "Enroll face" : "Face check-in",
+    p ? "Enroll face" : checkout ? "Face check-out" : "Face check-in",
     `${p ? person(p) : ""}
  <div class="viewer"><video id="preview" muted autoplay playsinline></video><div></div></div>
- <p id="guide" role="status">Starting camera and loading the local face model…</p>
- <div class="actions">${btn("capture", p ? "Capture sample 1" : "Scan face", "scan-face", "primary grow", 'id="capture" disabled')}${btn("flip", "", "switch-camera", "", 'id="flip" aria-label="Switch camera" disabled')}</div>
- <small>One consenting person at a time. A photo can fool the scanner. Check the suggested identity in person.</small>`,
+ <div id="readout" data-state="loading" role="status" aria-live="polite"><span id="guide">Starting camera…</span></div>
+ <div class="actions">
+ ${
+   p
+     ? btn(
+         "capture",
+         "Capture sample 1",
+         "scan-face",
+         "primary grow",
+         'id="capture" disabled',
+       )
+     : previewOnly
+       ? btn(
+           isSample() || !db.people.length ? "add" : "directory",
+           isSample() || !db.people.length ? "Add person" : "View people",
+           "users",
+           "primary grow",
+         )
+       : btn("close", "Stop camera", "camera", "grow")
+ }
+ ${btn("flip", "", "switch-camera", "", 'id="flip" aria-label="Switch camera" disabled')}</div>
+ ${previewOnly ? "<small>Camera preview only. Enroll a face in People to turn on automatic check-in.</small>" : ""}`,
   );
   const video = $("preview"),
-    capture = $("capture"),
     flip = $("flip"),
-    guide = $("guide");
+    capture = $("capture"),
+    guide = $("guide"),
+    readout = $("readout");
   let front = true,
     first = null;
   const prompt = () =>
-    first
-      ? "Look straight ahead again with a slight change of angle."
-      : "Center one face in the frame in even light.";
+    first ? "Try a slightly different angle." : "Center one face in the frame";
+  function show(message, state = "waiting") {
+    if (readout.dataset.state !== state) readout.dataset.state = state;
+    if (guide.textContent !== message) guide.textContent = message;
+  }
+  function failed(e) {
+    if (id !== session) return;
+    stop();
+    if (capture) capture.disabled = true;
+    show("Camera stopped", "stopped");
+    error(
+      e.name === "NotAllowedError"
+        ? "Camera access was denied. Allow camera access in the browser, then retry."
+        : e.name === "NotFoundError"
+          ? "No camera found. Connect a camera or use manual attendance."
+          : e,
+    );
+    flip.disabled = false;
+    flip.setAttribute("aria-label", "Retry camera");
+    flip.innerHTML = icon("refresh-cw");
+  }
+  function autoScan(signal) {
+    const matches = new MatchSequence();
+    let lastId = null,
+      scanDay = dateKey();
+    watchFrames(video, signal, async (time) => {
+      try {
+        const vector = await descriptor(video, matches.verify);
+        if (signal.aborted) return;
+        tick();
+        if (signal.aborted) return;
+        const now = new Date(),
+          d = dateKey(now),
+          t = timeKey(now);
+        if (scanDay !== d) {
+          matches.reset();
+          lastId = null;
+          scanDay = d;
+        }
+        const match = matches.observe(db.people, vector, time);
+        if (!match) {
+          if (!matches.candidate) {
+            lastId = null;
+            show("No close match");
+          } else if (matches.candidate !== lastId)
+            show("Matching…", "matching");
+          return 130;
+        }
+        const previous = record(db, match, d);
+        const change = attendanceChange(previous, t, db.cutoff, checkout);
+        if (change) {
+          const next = structuredClone(db);
+          next.records[d + "_" + match.uid] = change;
+          await save(next, signal);
+          if (signal.aborted) return;
+          activity = Date.now();
+        } else if (checkout) {
+          show(
+            previous.out
+              ? "Already checked out"
+              : previous.in
+                ? "Check-out must be later than check-in"
+                : "No check-in today",
+          );
+          return 1500;
+        } else if (!previous.in) {
+          show("Outside enrollment period");
+          return 1500;
+        }
+        lastId = match.uid;
+        show(match.name, "matched");
+        // Departure is an explicit, one-person action. Default arrival mode stays open.
+        if (checkout) {
+          stop();
+          flip.hidden = true;
+          readout
+            .closest("form")
+            .querySelector('[data-act="close"]').textContent = "Done";
+        }
+        return 1600;
+      } catch (err) {
+        if (signal.aborted) return;
+        if (!(err instanceof ScanHint)) {
+          failed(err);
+          return;
+        }
+        matches.reset();
+        lastId = null;
+        show(err.message);
+        return 330;
+      }
+    });
+  }
   async function start() {
     stop();
-    capture.disabled = flip.disabled = true;
+    const controller = new AbortController();
+    scanController = controller;
+    const { signal } = controller;
+    flip.disabled = true;
+    if (capture) capture.disabled = true;
+    show("Starting camera…", "loading");
     video.style.transform = front ? "scaleX(-1)" : "none";
     try {
       if (!navigator.mediaDevices?.getUserMedia)
@@ -696,33 +807,31 @@ async function camera(p) {
         },
         audio: false,
       });
-      if (id !== session) {
+      if (signal.aborted) {
         media.getTracks().forEach((t) => t.stop());
         return;
       }
       stream = media;
+      const track = media.getVideoTracks()[0];
+      track.addEventListener(
+        "ended",
+        () => failed(Error("Camera disconnected. Try again.")),
+        { signal },
+      );
       video.srcObject = media;
       await video.play();
-      guide.textContent = "Loading the face model on this device…";
-      await ready();
-      if (id !== session) return;
-      guide.textContent = prompt();
-      capture.disabled = flip.disabled = false;
-    } catch (e) {
-      if (id !== session) return;
-      stop();
-      guide.textContent =
-        "You can also mark attendance manually in the register.";
-      error(
-        e.name === "NotAllowedError"
-          ? "Camera access was denied. Allow camera access in the browser, then retry."
-          : e.name === "NotFoundError"
-            ? "No camera found. Connect a camera or use manual attendance."
-            : e,
-      );
+      if (signal.aborted) return;
+      if (!previewOnly) {
+        show("Loading face models…", "loading");
+        await ready();
+        if (signal.aborted) return;
+      }
       flip.disabled = false;
-      flip.setAttribute("aria-label", "Retry camera");
-      flip.innerHTML = icon("refresh-cw");
+      show(previewOnly ? "No faces enrolled" : prompt());
+      if (capture) capture.disabled = false;
+      else if (!previewOnly) autoScan(signal);
+    } catch (err) {
+      if (!signal.aborted) failed(err);
     }
   }
   flip.onclick = () => {
@@ -732,14 +841,15 @@ async function camera(p) {
     flip.setAttribute("aria-label", "Switch camera");
     start();
   };
-  capture.onclick = async () => {
-    capture.disabled = flip.disabled = true;
-    $("error").textContent = "";
-    guide.textContent = "Checking face…";
-    try {
-      const vector = await descriptor(video);
-      if (id !== session) return;
-      if (p) {
+  if (capture)
+    capture.onclick = async () => {
+      const signal = scanController.signal;
+      capture.disabled = flip.disabled = true;
+      $("error").textContent = "";
+      show("Checking face…", "matching");
+      try {
+        const vector = await descriptor(video, !!first);
+        if (signal.aborted) return;
         const [near] = rank(
           db.people.filter((a) => a.uid !== p.uid),
           vector,
@@ -759,52 +869,21 @@ async function camera(p) {
           who = next.people.find((a) => a.uid === p.uid);
         who.faces = [first, vector];
         who.consent = dateKey();
-        await save(next);
-        if (id === session) {
+        await save(next, signal);
+        if (!signal.aborted) {
           close();
           toast("Face enrolled for " + p.name);
         }
-      } else {
-        const match = identify(db.people, vector);
-        confirmScan(match);
+      } catch (e) {
+        if (!signal.aborted) error(e);
+      } finally {
+        if (!signal.aborted) {
+          show(prompt());
+          capture.disabled = flip.disabled = false;
+        }
       }
-    } catch (e) {
-      if (id === session) error(e);
-    } finally {
-      if (id === session) {
-        guide.textContent = prompt();
-        capture.disabled = flip.disabled = false;
-      }
-    }
-  };
+    };
   await start();
-}
-function confirmScan(p) {
-  const d = dateKey(),
-    k = d + "_" + p.uid,
-    previous = record(db, p, d);
-  if (previous.out)
-    return modal(
-      "Attendance complete",
-      person(p) +
-        `<p>Checked in at ${clock(previous.in)} and out at ${clock(previous.out)}. No change made.</p>` +
-        btn("close", "Done", "", "wide"),
-    );
-  const action = previous.in ? "check-out" : "check-in";
-  const t = timeKey();
-  modal(
-    "Confirm " + action,
-    person(p) +
-      `<p>${longDate(d)} · ${clock(t)}</p><p>Confirm the person in front of you matches this profile. If unsure, cancel and use manual attendance.</p>${submit("Confirm " + action)}${btn("close", "Cancel", "", "wide")}`,
-    async () => {
-      if (d !== dateKey()) throw Error("The day changed. Please scan again.");
-      const next = structuredClone(db);
-      next.records[k] = scanEntry(previous, t, db.cutoff);
-      await save(next);
-      close();
-      toast(p.name + " · " + action + " saved");
-    },
-  );
 }
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
@@ -857,6 +936,9 @@ document.addEventListener("click", (e) => {
         break;
       case "entry":
         entry(p, b.dataset.day);
+        break;
+      case "depart":
+        camera(null, true);
         break;
       case "scan":
         camera();

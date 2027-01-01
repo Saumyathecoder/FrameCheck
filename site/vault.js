@@ -61,8 +61,9 @@ export async function openVault(raw, password) {
     throw Error("Incorrect password or invalid backup. Nothing was changed.");
   }
 }
-export async function commit(raw, previous) {
+export async function commit(raw, previous, signal) {
   function write() {
+    signal?.throwIfAborted();
     if (localStorage.getItem(storageKey) !== previous)
       throw Error("Workspace changed in another tab. Reload to continue.");
     try {

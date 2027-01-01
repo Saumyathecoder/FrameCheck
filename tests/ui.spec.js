@@ -45,6 +45,7 @@ for (const w of [320, 375, 390, 768, 1024, 1440]) {
 test("mobile enrollment, recognition, duplicate prevention, removal and denied access", async ({
   page,
 }) => {
+  test.setTimeout(180000);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.clock.setFixedTime(new Date(2026, 3, 10, 9, 15));
   await synthetic(page);
@@ -63,24 +64,37 @@ test("mobile enrollment, recognition, duplicate prevention, removal and denied a
   await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 16000 });
   await expect(page.getByText("Enrolled", { exact: true })).toBeVisible();
   await click(page, "Overview");
-  const scan = async () => {
-    await click(page, "Start camera");
-    await expect(button(page, "Scan face")).toBeEnabled({ timeout: 10000 });
-    await click(page, "Scan face");
+  const guide = page.locator("#guide");
+  const expectName = async (name) => {
+    await expect(guide).toHaveText(name, { timeout: 30000 });
+    await expect(page.locator("#readout")).toHaveAttribute(
+      "data-state",
+      "matched",
+    );
+    await expect(
+      page.getByRole("button", { name: /Scan face|Confirm check/ }),
+    ).toHaveCount(0);
   };
   await page.evaluate(() => (window.person = 1));
-  await scan();
-  await expect(page.getByRole("alert")).toContainText("No close match", {
-    timeout: 16000,
-  });
-  await click(page, "Close");
+  await click(page, "Start camera");
+  await expect(guide).toHaveText("No close match", { timeout: 25000 });
+  await expect(page.locator(".ring b")).toHaveText("0%");
   await page.evaluate(() => (window.person = 0));
-  await scan();
-  await expect(button(page, "Confirm check-in")).toBeVisible({
-    timeout: 16000,
+  await expectName("Ada Example");
+  await expect(page.locator(".ring b")).toHaveText("100%");
+  await page.screenshot({ path: test.info().outputPath("auto.png") });
+  const original = await page.evaluate(() => JSON.stringify(localStorage));
+  await page.clock.setFixedTime(new Date(2026, 3, 10, 9, 18));
+  await page.evaluate(() => (window.person = -1));
+  await expect(guide).toHaveText("Center one face in the frame", {
+    timeout: 20000,
   });
-  await click(page, "Confirm check-in");
-  await expect(page.getByText("100%")).toBeVisible();
+  await page.evaluate(() => (window.person = 0));
+  await expectName("Ada Example");
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).toBe(
+    original,
+  );
+  await click(page, "Stop camera");
   expect(
     await page.evaluate(() => window.streams.every((s) => !s.active)),
   ).toBe(true);
@@ -89,21 +103,27 @@ test("mobile enrollment, recognition, duplicate prevention, removal and denied a
   await expect(page.getByText("Workspace locked")).toBeVisible();
   await fill(page, "Password", pass);
   await click(page, "Unlock workspace");
-  await scan();
-  await expect(button(page, "Confirm check-out")).toBeVisible({
-    timeout: 16000,
-  });
-  await click(page, "Confirm check-out");
+  await click(page, "Start camera");
+  await expectName("Ada Example");
+  await click(page, "Stop camera");
+  await click(page, "Attendance for Ada Example");
+  await expect(page.getByLabel("Check-in", { exact: true })).toHaveValue(
+    "09:15",
+  );
+  await expect(page.getByLabel("Check-out", { exact: true })).toHaveValue("");
+  await click(page, "Close");
+  await click(page, "Check out");
+  await expectName("Ada Example");
+  await click(page, "Done");
   await click(page, "Attendance for Ada Example");
   await expect(page.getByLabel("Check-out", { exact: true })).toHaveValue(
     "17:30",
   );
   await click(page, "Close");
-  await scan();
-  await expect(page.getByText("Attendance complete")).toBeVisible({
-    timeout: 16000,
-  });
-  await click(page, "Close");
+  await click(page, "Start camera");
+  await expectName("Ada Example");
+  await click(page, "Stop camera");
+  await expect(button(page, "Check out")).toHaveCount(0);
   await page.evaluate(
     () =>
       (navigator.mediaDevices.getUserMedia = async () => {
@@ -167,4 +187,92 @@ test("encrypted data persists, manual history, backup and restore", async ({
     "17:30",
   );
   await target.close();
+});
+
+test("sample camera opens immediately and stays read-only", async ({
+  page,
+}) => {
+  await synthetic(page);
+  await page.goto("./");
+  await click(page, "Start camera");
+  await expect(page.locator("#guide")).toHaveText("No faces enrolled");
+  await expect(page.locator("video")).toBeVisible();
+  await click(page, "Switch camera");
+  await expect(page.locator("#guide")).toHaveText("No faces enrolled");
+  await click(page, "Close");
+  expect(
+    await page.evaluate(
+      () =>
+        window.streams.length === 2 && window.streams.every((s) => !s.active),
+    ),
+  ).toBe(true);
+  expect(await page.evaluate(() => localStorage.length)).toBe(0);
+});
+
+test("legacy templates, two people in view and consecutive arrivals in the same session", async ({
+  page,
+}) => {
+  test.setTimeout(150000);
+  await synthetic(page);
+  await page.goto("./");
+  // Recreate descriptors with the original Tiny-only pipeline, before switching to the new scanner.
+  await page.evaluate(async (password) => {
+    const { ready } = await import("./vision.js");
+    const { dateKey, empty } = await import("./core.js");
+    const { storageKey, createKey, seal } = await import("./vault.js");
+    const api = await ready(),
+      db = empty();
+    for (const [i, name] of ["First Person", "Second Person"].entries()) {
+      window.person = i;
+      const v = document.createElement("video");
+      v.muted = true;
+      v.srcObject = await navigator.mediaDevices.getUserMedia({ video: true });
+      await v.play();
+      const [face] = await api
+        .detectAllFaces(
+          v,
+          new api.TinyFaceDetectorOptions({
+            inputSize: 416,
+            scoreThreshold: 0.45,
+          }),
+        )
+        .withFaceLandmarks()
+        .withFaceDescriptors();
+      v.srcObject.getTracks().forEach((t) => t.stop());
+      const template = Array.from(face.descriptor);
+      db.people.push({
+        uid: crypto.randomUUID(),
+        name,
+        start: dateKey(),
+        consent: dateKey(),
+        faces: [template, template],
+        code: "TEST" + i,
+        team: "",
+        role: "",
+        phone: "",
+        email: "",
+      });
+    }
+    localStorage.setItem(storageKey, await seal(db, await createKey(password)));
+  }, pass);
+  await page.reload();
+  await fill(page, "Password", pass);
+  await click(page, "Unlock workspace");
+  await page.evaluate(() => (window.person = -2));
+  await click(page, "Start camera");
+  await expect(page.locator("#guide")).toHaveText("One person at a time", {
+    timeout: 30000,
+  });
+  await expect(page.locator(".ring b")).toHaveText("0%");
+  await page.evaluate(() => (window.person = 0));
+  await expect(page.locator("#guide")).toHaveText("First Person", {
+    timeout: 30000,
+  });
+  await expect(page.locator(".ring b")).toHaveText("50%");
+  await page.evaluate(() => (window.person = 1));
+  await expect(page.locator("#guide")).toHaveText("Second Person", {
+    timeout: 30000,
+  });
+  await expect(page.locator(".ring b")).toHaveText("100%");
+  await click(page, "Stop camera");
 });

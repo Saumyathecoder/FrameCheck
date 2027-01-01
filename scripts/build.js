@@ -13,6 +13,7 @@ const dir = "dist/assets/";
 mkdirSync(dir + "models", { recursive: true });
 for (const model of [
   "tiny_face_detector",
+  "ssd_mobilenetv1",
   "face_landmark_68",
   "face_recognition",
 ]) {
